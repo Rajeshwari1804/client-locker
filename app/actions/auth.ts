@@ -2,17 +2,23 @@
 "use server";
 
 import { redirect } from "next/navigation";
+import { cookies } from "next/headers";
+import { getDb } from "@/lib/db";
 import {
-  getUserByEmail,
-  verifyPassword,
-  setSession,
-  clearSession,
-  dashboardFor,
-  generateOtp,
-  verifyOtp,
-  SessionUser,
-} from "@/lib/session";
-import { logActivity } from "@/lib/activity";
+  createSessionToken,
+  verifySessionToken,
+} from "@/lib/auth";
+
+const SESSION_COOKIE_NAME = "clientlocker_session";
+const SESSION_DURATION_HOURS = 24;
+
+function dashboardFor(role: string) {
+  if (role === "partner") return "/partner/dashboard";
+  if (role === "staff") return "/staff/dashboard";
+  if (role === "client") return "/client/dashboard";
+  if (role === "auditor") return "/auditor/dashboard";
+  return "/dashboard";
+}
 
 // ─── Login ────────────────────────────────────────────────────────────────────
 
@@ -25,35 +31,43 @@ export async function loginAction(
 
   if (!email || !password) return "Email and password are required.";
 
-  const user = await getUserByEmail(email);
-  if (!user) return "Invalid email or password.";
+  // Look up user in the in-memory / file-based DB (no Supabase needed)
+  const db = getDb();
+  const user = db.people.find(
+    (p) => p.email.toLowerCase() === email
+  );
 
-  const ok = await verifyPassword(password, user.password_hash);
-  if (!ok) {
-    await logActivity({ userId: null, action: `failed_login:${email}`, blocked: true });
+  if (!user || user.password !== password) {
     return "Invalid email or password.";
   }
 
-  await logActivity({ userId: user.id, action: "login", blocked: false });
-
-  // Partners need 2FA — set a pending session and redirect to OTP screen
+  // Partners get a 2FA OTP screen
   if (user.role === "partner") {
-    const otp = await generateOtp(user.id);
-    // In production this would be emailed — log to console in dev
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    // Store OTP in a temporary cookie (dev only — in prod this goes to email)
+    const cookieStore = await cookies();
+    cookieStore.set("cl_pending_otp", JSON.stringify({ userId: user.id, otp }), {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "lax",
+      path: "/",
+      maxAge: 300, // 5 minutes
+    });
     console.log(`[DEV] 2FA OTP for ${email}: ${otp}`);
-
-    const pendingSession: SessionUser = {
-      id:         user.id,
-      email:      user.email,
-      name:       user.name,
-      role:       user.role,
-      pendingOtp: true,
-    };
-    await setSession(pendingSession);
     redirect("/login/otp");
   }
 
-  await setSession({ id: user.id, email: user.email, name: user.name, role: user.role });
+  // Set session cookie directly
+  const token = createSessionToken(user.id);
+  const cookieStore = await cookies();
+  cookieStore.set(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/",
+    maxAge: SESSION_DURATION_HOURS * 3600,
+  });
+
   redirect(dashboardFor(user.role));
 }
 
@@ -63,27 +77,49 @@ export async function verifyOtpAction(
   _prevState: string | null,
   formData: FormData
 ): Promise<string | null> {
-  const { getSession } = await import("@/lib/session");
-  const session = await getSession();
-  if (!session || !session.pendingOtp) {
+  const cookieStore = await cookies();
+  const pendingRaw = cookieStore.get("cl_pending_otp")?.value;
+  if (!pendingRaw) redirect("/login");
+
+  let pending: { userId: string; otp: string };
+  try {
+    pending = JSON.parse(pendingRaw);
+  } catch {
     redirect("/login");
   }
 
   const code = (formData.get("code") as string || "").trim();
-  const valid = await verifyOtp(session.id, code);
-  if (!valid) {
-    await logActivity({ userId: session.id, action: "failed_otp", blocked: true });
+  if (code !== pending!.otp) {
     return "Invalid or expired code. Try logging in again.";
   }
 
-  await logActivity({ userId: session.id, action: "otp_verified", blocked: false });
-  await setSession({ id: session.id, email: session.email, name: session.name, role: session.role });
-  redirect(dashboardFor(session.role));
+  // Clear OTP cookie and set real session
+  cookieStore.delete("cl_pending_otp");
+
+  const db = getDb();
+  const user = db.people.find((p) => p.id === pending!.userId);
+  if (!user) redirect("/login");
+
+  const token = createSessionToken(user!.id);
+  cookieStore.set(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/",
+    maxAge: SESSION_DURATION_HOURS * 3600,
+  });
+
+  redirect(dashboardFor(user!.role));
 }
 
 // ─── Logout ───────────────────────────────────────────────────────────────────
 
 export async function logoutAction(): Promise<void> {
-  await clearSession();
+  const cookieStore = await cookies();
+  cookieStore.delete(SESSION_COOKIE_NAME);
   redirect("/login");
 }
+
+// ─── Re-export verifySessionToken for middleware / getCurrentUser ──────────────
+
+export { verifySessionToken };
