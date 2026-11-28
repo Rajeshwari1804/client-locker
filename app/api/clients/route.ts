@@ -1,51 +1,32 @@
+// GET /api/clients — returns only clients the current user can access
 import { NextResponse } from "next/server";
-import { getCurrentUser } from "@/lib/auth";
-import { getDb } from "@/lib/db";
+import { getSession } from "@/lib/session";
+import { supabaseAdmin } from "@/lib/supabase";
+import { getAccessibleClientIds } from "@/lib/access";
+import { logActivity } from "@/lib/activity";
 
 export async function GET() {
-  const user = await getCurrentUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized: Please log in" }, { status: 401 });
+  const session = await getSession();
+  if (!session || session.pendingOtp) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const db = getDb();
-
-  let accessibleClients = db.clients;
-
-  if (user.role === "partner") {
-    // Partners see all clients
-    accessibleClients = db.clients;
-  } else if (user.role === "client") {
-    // Clients see only their own client
-    accessibleClients = db.clients.filter((c) => c.id === user.client_id);
-  } else if (user.role === "staff" || user.role === "auditor") {
-    // Staff & auditors see only clients assigned to them in client_access
-    const allowedClientIds = new Set(
-      db.client_access
-        .filter((ca) => ca.person_id === user.id)
-        .map((ca) => ca.client_id)
-    );
-    accessibleClients = db.clients.filter((c) => allowedClientIds.has(c.id));
-  } else {
-    accessibleClients = [];
+  // Clients use their own dashboard route
+  if (session.role === "client") {
+    await logActivity({ userId: session.id, action: "list_clients_as_client", blocked: true });
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  // Enrich with file count and checklist stats
-  const clientList = accessibleClients.map((client) => {
-    const filesCount = db.files.filter((f) => f.client_id === client.id).length;
-    const checklist = db.checklist_items.filter((ci) => ci.client_id === client.id);
-    const completedItems = checklist.filter((ci) => ci.done === "yes").length;
+  const accessible = await getAccessibleClientIds(session.id, session.role);
 
-    return {
-      id: client.id,
-      name: client.name,
-      firm_id: client.firm_id,
-      files_count: filesCount,
-      checklist_total: checklist.length,
-      checklist_completed: completedItems,
-      created_at: client.created_at,
-    };
-  });
+  let query = supabaseAdmin.from("clients").select("id, name, industry, created_at");
+  if (accessible !== "all") {
+    if (accessible.length === 0) return NextResponse.json({ clients: [] });
+    query = query.in("id", accessible);
+  }
 
-  return NextResponse.json({ clients: clientList });
+  const { data, error } = await query.order("name");
+  if (error) return NextResponse.json({ error: "Failed to fetch clients" }, { status: 500 });
+
+  return NextResponse.json({ clients: data });
 }

@@ -1,63 +1,46 @@
+// GET /api/clients/[id] — single client detail with files and checklist
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser, checkClientAccess } from "@/lib/auth";
-import { getDb } from "@/lib/db";
+import { getSession } from "@/lib/session";
+import { supabaseAdmin } from "@/lib/supabase";
+import { checkAccess } from "@/lib/access";
+import { logActivity } from "@/lib/activity";
 
 export async function GET(
-  req: NextRequest,
+  _req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const user = await getCurrentUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized: Please log in" }, { status: 401 });
+  const session = await getSession();
+  if (!session || session.pendingOtp) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const { id } = await context.params;
-  const db = getDb();
-  const client = db.clients.find((c) => c.id === id);
+  const { id: clientId } = await context.params;
 
-  if (!client) {
-    return NextResponse.json({ error: "Client not found" }, { status: 404 });
+  // Client role: only their own company
+  if (session.role === "client") {
+    await logActivity({ userId: session.id, clientId, action: "client_tried_generic_route", blocked: true });
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const hasAccess = checkClientAccess(user, id);
-  if (!hasAccess) {
-    // Log blocked access attempt
-    db.activity_log.unshift({
-      id: "log_" + Date.now(),
-      person_id: user.id,
-      person_name: user.name,
-      file_id: null,
-      file_name: null,
-      action: `unauthorized_client_access_attempt: ${client.name}`,
-      blocked: "yes",
-      created_at: new Date().toISOString(),
-    });
-
-    return NextResponse.json(
-      { error: "Forbidden: You are not assigned or authorized to view this client" },
-      { status: 403 }
-    );
+  const allowed = await checkAccess(session.id, session.role, clientId);
+  if (!allowed) {
+    await logActivity({ userId: session.id, clientId, action: `blocked_client_access`, blocked: true });
+    return NextResponse.json({ error: "Forbidden: You are not assigned to this client" }, { status: 403 });
   }
 
-  const clientFiles = db.files.filter((f) => f.client_id === id);
-  const checklist = db.checklist_items.filter((ci) => ci.client_id === id);
-  const assignedStaff = db.client_access
-    .filter((ca) => ca.client_id === id)
-    .map((ca) => {
-      const person = db.people.find((p) => p.id === ca.person_id);
-      return {
-        id: ca.id,
-        person_id: ca.person_id,
-        name: person ? person.name : "Unknown",
-        role: person ? person.role : "Unknown",
-        email: person ? person.email : "",
-      };
-    });
+  const { data: client } = await supabaseAdmin.from("clients").select("*").eq("id", clientId).single();
+  if (!client) return NextResponse.json({ error: "Client not found" }, { status: 404 });
 
-  return NextResponse.json({
-    client,
-    files: clientFiles,
-    checklist,
-    assigned_staff: assignedStaff,
-  });
+  const { data: files } = await supabaseAdmin
+    .from("files")
+    .select("id, name, file_type, file_size, checklist_item, created_at, uploaded_by")
+    .eq("client_id", clientId)
+    .order("created_at", { ascending: false });
+
+  const { data: assignedStaff } = await supabaseAdmin
+    .from("client_access")
+    .select("id, user_id, expires_at, users(name, email, role)")
+    .eq("client_id", clientId);
+
+  return NextResponse.json({ client, files: files ?? [], assigned_staff: assignedStaff ?? [] });
 }
