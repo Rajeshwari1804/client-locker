@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
+    "dev": "next dev --webpack",
+    "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
     "seed": "tsx scripts/seed.ts",
@@ -12,14 +12,15 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.109.0",
+    "@tailwindcss/postcss": "^4.3.5",
     "@types/bcryptjs": "^2.4.6",
     "bcryptjs": "^3.0.3",
     "next": "16.4.5",
+    "postcss": "^8.5.34",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },
   "devDependencies": {
-    "@tailwindcss/turbopack": "^4",
     "@types/jest": "^30.0.0",
     "@types/node": "^20",
     "@types/react": "^19",
@@ -33,5 +34,8 @@
     "ts-jest": "^29.4.15",
     "tsx": "^4.23.15",
     "typescript": "^5"
+  },
+  "overrides": {
+    "magic-string": "0.30.18"
   }
 }
